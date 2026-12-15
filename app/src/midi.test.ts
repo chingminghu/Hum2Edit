@@ -1,0 +1,39 @@
+import { describe, expect, it } from 'vitest';
+import { encodeMidi, makeBars, makeDemo, mockEdit, parseMidi, secondsToTick, tickToSeconds } from './midi.js';
+
+describe('MIDI timing and editing', () => {
+  it('round-trips notes, tempo and time signature', () => {
+    const original = makeDemo();
+    const encoded = encodeMidi(original);
+    const parsed = parseMidi(encoded.buffer);
+    expect(parsed.notes).toHaveLength(original.notes.length);
+    expect(parsed.bars).toEqual(original.bars);
+    expect(parsed.tempos).toEqual(original.tempos);
+    expect(parsed.signatures).toEqual(original.signatures);
+    expect(parsed.notes.map(n => [n.pitch, n.start, n.end]).sort()).toEqual(original.notes.map(n => [n.pitch, n.start, n.end]).sort());
+  });
+
+  it('converts between ticks and seconds across tempo changes', () => {
+    const midi = makeDemo();
+    midi.tempos = [{ tick: 0, us: 500000 }, { tick: 1920, us: 1000000 }];
+    expect(tickToSeconds(midi, 1920)).toBe(2);
+    expect(tickToSeconds(midi, 3840)).toBe(6);
+    for (const tick of [0, 480, 1920, 2500, 8000]) expect(secondsToTick(midi, tickToSeconds(midi, tick))).toBeCloseTo(tick);
+  });
+
+  it('splits bars at time-signature changes', () => {
+    const midi = makeDemo(); midi.signatures = [{ tick: 0, numerator: 4, denominator: 4 }, { tick: 1920, numerator: 3, denominator: 4 }];
+    expect(makeBars(midi).slice(0, 3)).toEqual([{ start: 0, end: 1920 }, { start: 1920, end: 3360 }, { start: 3360, end: 4800 }]);
+  });
+
+  it('only edits notes starting inside the selected half-open bar range', () => {
+    const midi = makeDemo(), result = mockEdit(midi, { start: 1, end: 3 });
+    midi.notes.forEach((note, i) => {
+      const selected = note.start >= midi.bars[1].start && note.start < midi.bars[2].end && note.channel !== 9;
+      expect(result.notes[i].pitch).toBe(selected ? Math.min(127, note.pitch + 2) : note.pitch);
+      expect(note.pitch).toBe(midi.notes[i].pitch);
+    });
+  });
+
+  it('rejects malformed files', () => expect(() => parseMidi(new ArrayBuffer(8))).toThrow());
+});
