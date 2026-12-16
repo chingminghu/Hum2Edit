@@ -1,3 +1,4 @@
 [submodule "backend/vendor/humming_transcription"]
 	path = backend/vendor/humming_transcription
 	url = https://github.com/shubham-gupta-30/humming_transcription.git
+	ignore = dirty
