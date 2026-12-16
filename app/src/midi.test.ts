@@ -13,6 +13,19 @@ describe('MIDI timing and editing', () => {
     expect(parsed.notes.map(n => [n.pitch, n.start, n.end]).sort()).toEqual(original.notes.map(n => [n.pitch, n.start, n.end]).sort());
   });
 
+  it('preserves program changes on each channel through export and import', () => {
+    const midi = makeDemo();
+    midi.programs = [{ tick: 0, channel: 0, program: 40 }, { tick: 960, channel: 0, program: 73 }, { tick: 0, channel: 1, program: 24 }];
+    midi.banks = [{ tick: 0, channel: 0, controller: 0, value: 2 }, { tick: 960, channel: 0, controller: 32, value: 3 }];
+    midi.controls = [{ tick: 240, channel: 0, controller: 64, value: 127 }];
+    midi.bends = [{ tick: 480, channel: 0, value: 9000 }];
+    const parsed = parseMidi(encodeMidi(midi).buffer);
+    expect(parsed.controls).toEqual(midi.controls);
+    expect(parsed.bends).toEqual(midi.bends);
+    expect(parsed.banks).toEqual(midi.banks);
+    expect(parsed.programs).toEqual([{ tick: 0, channel: 0, program: 40 }, { tick: 0, channel: 1, program: 24 }, { tick: 960, channel: 0, program: 73 }]);
+  });
+
   it('converts between ticks and seconds across tempo changes', () => {
     const midi = makeDemo();
     midi.tempos = [{ tick: 0, us: 500000 }, { tick: 1920, us: 1000000 }];

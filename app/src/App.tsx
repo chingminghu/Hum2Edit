@@ -6,17 +6,17 @@ import { musicService, transcriptionMode } from './services';
 import type { BarRange, Midi } from './types';
 
 const time = (s: number) => `${Math.floor(Math.max(0, s) / 60)}:${String(Math.floor(Math.max(0, s)) % 60).padStart(2, '0')}`;
-type Snapshot = { tick: number; playing: boolean };
+type Snapshot = { tick: number; playing: boolean; loading: boolean; error?: string | null };
 function usePlayer() {
-  const [snapshot, setSnapshot] = useState<Snapshot>({ tick: 0, playing: false });
-  const player = useMemo(() => new Player(p => setSnapshot({ tick: p.tick, playing: p.playing })), []);
+  const [snapshot, setSnapshot] = useState<Snapshot>({ tick: 0, playing: false, loading: false });
+  const player = useMemo(() => new Player(p => setSnapshot({ tick: p.tick, playing: p.playing, loading: p.loading, error: p.error })), []);
   useEffect(() => () => player.pause(), [player]);
   return { player, ...snapshot };
 }
 type PlayerState = ReturnType<typeof usePlayer>;
 function Transport({ state, onPlay }: { state: PlayerState; onPlay: () => void }) {
-  const { player, tick, playing } = state;
-  return <div className="transport"><button className="play" aria-label={playing ? '暫停' : '播放'} onClick={onPlay}>{playing ? '❚❚' : '▶'}</button><button aria-label="回到開頭" onClick={() => player.seek(0)}>↤</button><span className="time">{player.midi ? `${time(tickToSeconds(player.midi, tick))} / ${time(tickToSeconds(player.midi, player.midi.maxTick))}` : '0:00 / 0:00'}</span><span className="spacer"/><label>音量 <input type="range" min="0" max="1" step="0.05" defaultValue="0.55" aria-label="音量" onChange={e => player.setVolume(Number(e.target.value))}/></label></div>;
+  const { player, tick, playing, loading, error } = state;
+  return <div className="transport"><button className="play" aria-label={playing || loading ? '暫停' : '播放'} onClick={onPlay}>{loading ? '…' : playing ? '❚❚' : '▶'}</button>{loading && <span>載入音源中…</span>}{error && <span role="alert">播放失敗：{error}</span>}<button aria-label="回到開頭" onClick={() => player.seek(0)}>↤</button><span className="time">{player.midi ? `${time(tickToSeconds(player.midi, tick))} / ${time(tickToSeconds(player.midi, player.midi.maxTick))}` : '0:00 / 0:00'}</span><span className="spacer"/><label>音量 <input type="range" min="0" max="1" step="0.05" defaultValue="0.55" aria-label="音量" onChange={e => player.setVolume(Number(e.target.value))}/></label></div>;
 }
 function Heading({ kicker, title, description, side }: { kicker: string; title: string; description: string; side?: React.ReactNode }) {
   return <div className="section-heading compact"><div><div className="section-kicker">{kicker}</div><h2>{title} <span>✳</span></h2><p>{description}</p></div>{side}</div>;
@@ -35,7 +35,7 @@ export default function App() {
   useEffect(() => { if (!audio) { setAudioUrl(''); return; } const url = URL.createObjectURL(audio); setAudioUrl(url); return () => URL.revokeObjectURL(url); }, [audio]);
   useEffect(() => { if (!notice) return; const id = setTimeout(() => setNotice(''), 5000); return () => clearTimeout(id); }, [notice]);
   const stopAll = (except?: Player) => { for (const p of [sourcePlayer.player, humPlayer.player, resultPlayer.player]) if (p !== except) p.pause(); };
-  const toggle = (player: Player) => { if (player.playing) player.pause(); else { stopAll(player); player.play().catch(() => setNotice('無法啟動音訊播放，請檢查瀏覽器音訊設定。')); } };
+  const toggle = (player: Player) => { if (player.playing || player.loading) player.pause(); else { stopAll(player); player.play().catch(error => setNotice(`無法啟動音訊播放：${error instanceof Error ? error.message : '請檢查瀏覽器音訊設定。'}`)); } };
   const invalidate = () => { revision.current++; if (recorder.current?.state === 'recording') recorder.current.stop(); setHum(null); setEdited(null); setHummingOpen(false); humPlayer.player.pause(); resultPlayer.player.pause(); };
   const load = (midi: Midi, filename: string) => { stopAll(); invalidate(); setSource(midi); setName(filename); setRange(null); setUndo(null); setAudio(null); sourcePlayer.player.setMidi(midi); };
   const upload = async (file?: File) => { if (!file) return; if (!/\.(mid|midi)$/i.test(file.name)) return setNotice('請選擇 .mid 或 .midi 檔案。'); if (file.size > 10 * 1024 * 1024) return setNotice('MIDI 檔案不能超過 10 MB。'); try { load(parseMidi(await file.arrayBuffer()), file.name); } catch (error) { setNotice(`無法讀取 MIDI：${error instanceof Error ? error.message : '檔案格式錯誤'}`); } };
