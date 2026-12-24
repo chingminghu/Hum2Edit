@@ -1,7 +1,30 @@
+import { threeRoleMidi } from './test/midiFixture';
 import { describe, expect, it } from 'vitest';
 import { encodeMidi, makeBars, makeDemo, mockEdit, parseMidi, secondsToTick, tickToSeconds } from './midi.js';
 
 describe('MIDI timing and editing', () => {
+  it('preserves the entire original file and owns its input/output byte buffers', () => {
+    const bytes = threeRoleMidi();
+    const expected = bytes.slice();
+    const midi = parseMidi(bytes.buffer);
+    expect(midi.trackCount).toBe(3);
+    expect(midi.notes.map(n => n.track)).toEqual([0, 1, 2]);
+    bytes.fill(0);
+    expect(encodeMidi(midi)).toEqual(expected);
+    const exported = encodeMidi(midi);
+    exported.fill(0);
+    expect(encodeMidi(midi)).toEqual(expected);
+    midi.transcriptionModel = 'harmonic_cqt';
+    expect(encodeMidi(midi)).toEqual(expected);
+  });
+
+  it('does not export stale original notes after an in-place or mock edit', () => {
+    const midi = parseMidi(threeRoleMidi().buffer);
+    midi.notes[0].pitch = 75;
+    expect(parseMidi(encodeMidi(midi).buffer).notes.some(n => n.pitch === 75)).toBe(true);
+    const edited = mockEdit(parseMidi(threeRoleMidi().buffer), { start: 0, end: 1 });
+    expect(parseMidi(encodeMidi(edited).buffer).notes.map(n => n.pitch).sort()).toEqual([62, 63, 64]);
+  });
   it('round-trips notes, tempo and time signature', () => {
     const original = makeDemo();
     const encoded = encodeMidi(original);

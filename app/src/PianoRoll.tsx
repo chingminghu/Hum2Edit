@@ -1,5 +1,6 @@
 import { useEffect, useRef, type PointerEvent, type UIEvent } from 'react';
 import type { BarRange, Midi, Note } from './types';
+import { pitchRange } from './pitchRange';
 
 interface Props { midi: Midi; tick: number; range?: BarRange | null; editable?: boolean; edited?: boolean; pitchNotes?: Note[]; onSeek: (tick: number) => void; onSelect?: (range: BarRange) => void; onScroll?: (left: number) => void; scrollLeft?: number; }
 
@@ -21,8 +22,8 @@ export default function PianoRoll({ midi, tick, range, editable, edited, pitchNo
       surface.width = width * dpr; surface.height = height * dpr; surface.style.width = `${width}px`; surface.style.height = `${height}px`;
       const ctx = surface.getContext('2d'); if (!ctx) return; ctx.scale(dpr, dpr);
       ctx.fillStyle = '#fafbf8'; ctx.fillRect(0, 0, width, height);
-      let min = 127, max = 0; for (const n of pitchNotes ?? midi.notes) { min = Math.min(min, n.pitch); max = Math.max(max, n.pitch); }
-      min = Math.max(0, min - 3); max = Math.min(127, max + 3); const row = (height - 30) / (max - min + 1);
+      const { min, max } = pitchRange(pitchNotes ? [...midi.notes, ...pitchNotes] : midi.notes);
+      const row = (height - 30) / (max - min + 1);
       for (let pitch = min; pitch <= max; pitch++) { const y = 30 + (max - pitch) * row;
         if ([1, 3, 6, 8, 10].includes(pitch % 12)) { ctx.fillStyle = '#f1f4ee'; ctx.fillRect(42, y, width - 42, row); }
         if (pitch % 12 === 0) { ctx.fillStyle = '#9ba89a'; ctx.font = '10px sans-serif'; ctx.fillText(`C${Math.floor(pitch / 12) - 1}`, 8, y + row * .75); }
@@ -30,7 +31,16 @@ export default function PianoRoll({ midi, tick, range, editable, edited, pitchNo
       }
       if (range && midi.bars[range.start] && midi.bars[range.end - 1]) { const a = xFor(midi.bars[range.start].start), b = xFor(midi.bars[range.end - 1].end); ctx.fillStyle = '#dcebc780'; ctx.fillRect(a, 30, b - a, height - 30); }
       midi.bars.forEach((bar, i) => { const x = xFor(bar.start); ctx.strokeStyle = '#dce4d9'; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); ctx.fillStyle = '#889686'; ctx.font = '10px sans-serif'; ctx.fillText(String(i + 1), x + 6, 19); });
-      for (const note of midi.notes) { const x = xFor(note.start), w = Math.max(2, xFor(note.end) - x), y = 30 + (max - note.pitch) * row; ctx.fillStyle = edited ? '#d28b69' : note.track % 2 ? '#b5cba7' : '#759a75'; ctx.globalAlpha = .85; ctx.fillRect(x + 1, y + 1, Math.max(1, w - 2), Math.max(2, row - 2)); ctx.globalAlpha = 1; }
+      // Keep role brightness consistent even when MIDI track order changes.
+      const palette: Record<string, string> = edited
+        ? { MELODY: '#88452f', BRIDGE: '#bd7958', PIANO: '#dfae94' }
+        : { MELODY: '#416a41', BRIDGE: '#759a75', PIANO: '#b5cba7' };
+      const tracks = [...new Set(midi.notes.map(note => note.track))];
+      const trackColors = new Map(tracks.map(track => {
+        const role = midi.trackNames?.[track]?.trim().toUpperCase();
+        return [track, palette[role ?? ''] ?? (tracks.length === 1 ? palette.MELODY : palette.BRIDGE)];
+      }));
+      for (const note of midi.notes) { const x = xFor(note.start), w = Math.max(2, xFor(note.end) - x), y = 30 + (max - note.pitch) * row; ctx.fillStyle = trackColors.get(note.track)!; ctx.globalAlpha = .85; ctx.fillRect(x + 1, y + 1, Math.max(1, w - 2), Math.max(2, row - 2)); ctx.globalAlpha = 1; }
       const x = xFor(tick); ctx.strokeStyle = '#dc805a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); ctx.fillStyle = '#dc805a'; ctx.beginPath(); ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 8); ctx.fill();
     };
     draw(); const observer = new ResizeObserver(draw); observer.observe(element); return () => observer.disconnect();

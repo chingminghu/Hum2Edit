@@ -2,6 +2,8 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
+from functools import lru_cache
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,6 +13,9 @@ import wave
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import Response
 from humtrans import HumTrans, ModelUnavailable
+from pipeline_api import create_router
+from hum2edit.domain import ModelSpec
+from hum2edit.runtime import build_runtime
 
 MAX_BYTES = 25 * 1024 * 1024
 MAX_SECONDS = 60
@@ -24,6 +29,20 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Hum2Edit transcription", lifespan=lifespan)
+
+
+@lru_cache(maxsize=1)
+def pipeline_runtime():
+    return build_runtime(os.environ.get("HUM2EDIT_FACTORY"))
+
+
+app.include_router(create_router(
+    pipeline_runtime,
+    Path(os.environ["HUM2EDIT_CHECKPOINT"]).expanduser() if os.environ.get("HUM2EDIT_CHECKPOINT") else None,
+    ModelSpec(os.environ.get("HUM2EDIT_REPRESENTATION", "grid16-four-stream-v2"),
+              os.environ.get("HUM2EDIT_DECODING", "masked-prediction"),
+              os.environ.get("HUM2EDIT_ARCHITECTURE", "v3-ah-bidirectional")),
+))
 
 
 @app.get("/health")
