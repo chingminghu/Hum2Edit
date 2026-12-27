@@ -15,6 +15,7 @@ VENDOR = Path(__file__).with_name('vendor')
 sys.path.insert(0, str(VENDOR))
 from Models.hum_chord_transformer_v5a3 import HumChordTransformer  # noqa: E402
 from dataloader.POPloader_v5a3 import MASK_ID, N_IN, pack_hum, tracks_to_grid  # noqa: E402
+from dataloader.chord_timeline_v5a3 import chord_onset_flags  # noqa: E402
 from dataloader.hum_draft_v5a3 import W_ALIGNED, sounding  # noqa: E402
 from src.generate_v5a3 import infill, parts_of  # noqa: E402
 
@@ -75,6 +76,38 @@ def decode_gap(sequence, lo, hi):
     return Segment(tuple(notes), (hi - lo) / 4, track_roles=roles)
 
 
+def build_chord_grid(chords_payload, window_start, max_steps):
+    """Expand per-beat chord analysis JSON into V5A3 (max_steps, 6) int64 grid."""
+    if not isinstance(chords_payload, dict):
+        raise PipelineError('chords 必須是 JSON 物件')
+    key = chords_payload.get('key')
+    items = chords_payload.get('chords')
+    if not isinstance(key, dict) or not isinstance(items, list):
+        raise PipelineError('chords 必須包含 key 與 chords 陣列')
+    tonic, mode = key.get('tonic'), key.get('mode')
+    if (type(tonic) is not int or not 0 <= tonic <= 11
+            or type(mode) is not int or mode not in (0, 1)):
+        raise PipelineError('chords.key 必須包含 tonic (0–11) 與 mode (0/1)')
+    beat_map = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise PipelineError('chords 項目必須是物件')
+        beat, root, quality = entry.get('beat'), entry.get('root'), entry.get('quality')
+        if type(beat) is not int or beat < 0:
+            raise PipelineError('chords[].beat 必須是非負整數')
+        if (type(root) is not int or not 0 <= root <= 12
+                or type(quality) is not int or quality not in (0, 1, 2)
+                or (root == 12) != (quality == 0)):
+            raise PipelineError('chords[] 的 root/quality 不合法（需為 maj/min 或 root=12, quality=0）')
+        beat_map[beat] = (root, quality)
+    c5 = np.empty((max_steps, 5), dtype=np.int64)
+    for t in range(max_steps):
+        abs_beat = int(np.floor(window_start + t / 4.0 + 1e-8))
+        root, quality = beat_map.get(abs_beat, (12, 0))
+        c5[t] = (root, quality, tonic, mode, 12)
+    return np.concatenate([c5, chord_onset_flags(c5)[:, None]], axis=1)
+
+
 class V5A3Bridge:
     def __init__(self, checkpoint, device='cpu', temperature=0.2, rounds=10):
         if device == 'auto':
@@ -92,9 +125,9 @@ class V5A3Bridge:
         self.model.to(device).eval()
         self.ck = {k: v for k, v in self.ck.items() if k != 'model'}
         self.max_steps = min(256, self.model.pos.pe.shape[0])
-        self.io = MidoMidiIO(note_overlap='fifo', global_conflicts='last')
+        self.io = MidoMidiIO(note_overlap='fifo', global_conflicts='last', malformed_notes='ignore')
 
-    def generate(self, source_path, humming_path, output_path, start_bar, end_bar, seed=0):
+    def generate(self, source_path, humming_path, output_path, start_bar, end_bar, seed=0, chords=None):
         if seed < 0:
             raise PipelineError('seed 必須大於等於 0')
         source, humming = self.io.read(source_path), self.io.read(humming_path)
@@ -122,7 +155,12 @@ class V5A3Bridge:
         seq[mask] = MASK_ID
         if np.any(seq < 0) or np.any(seq >= np.array(N_IN)):
             raise PipelineError('V5A3 tokenizer produced invalid input IDs')
-        chord = np.zeros((self.max_steps, 6), dtype=np.int64)
+        if chords is not None:
+            chord = build_chord_grid(chords, context.window_start, self.max_steps)
+            chord_on = True
+        else:
+            chord = np.zeros((self.max_steps, 6), dtype=np.int64)
+            chord_on = False
         K = self.model.hum_k
         pitch, onset = humming_bins(humming, context.end - context.start, K,
                                     self.ck.get('hum_timing', 'free'))
@@ -131,7 +169,7 @@ class V5A3Bridge:
         batch = {k: torch.from_numpy(np.array(v))[None].to(self.device) for k, v in
                  dict(x=seq, mask=mask, chord=chord, hum=hum, draft=draft).items()}
         gen = torch.Generator(self.device).manual_seed(seed)
-        generated = infill(self.model, batch, chord_on=False, hum_on=True,
+        generated = infill(self.model, batch, chord_on=chord_on, hum_on=True,
                            temperature=self.temperature, gen=gen, rounds=self.rounds)[0].cpu().numpy()
         if not np.array_equal(generated[~mask], seq[~mask]):
             raise PipelineError('V5A3 changed visible context tokens')
@@ -140,7 +178,8 @@ class V5A3Bridge:
         result = merger.merge(replace(source, track_roles=context.track_roles), context, segment)
         validator.validate(source, result, context)
         self.io.write(result, output_path)
-        return {'model': 'V5A3', 'chord_on': False, 'kstar_uses_chords': False,
+        return {'model': 'V5A3', 'chord_on': chord_on, 'kstar_uses_chords': chord_on,
+                'key': chords.get('key') if chords is not None else None,
                 'hum_timing': self.ck.get('hum_timing', 'free'), 'kstar': int(shift),
                 'seed': seed, 'mask_bars': end_bar - start_bar,
                 'trained_mask_bars': self.ck.get('mask_bars', []),

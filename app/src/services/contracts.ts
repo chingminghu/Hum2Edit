@@ -1,4 +1,4 @@
-import type { BarRange, Midi } from '../types';
+import type { BarRange, ChordAnalysis, Midi } from '../types';
 
 export interface PipelineStatus {
   configured: boolean;
@@ -10,5 +10,5 @@ export interface PipelineStatus {
 
 export interface MusicService {
   transcribe(audio: Blob): Promise<Midi>;
-  generate(source: Midi, range: BarRange, humming: Midi): Promise<Midi>;
+  generate(source: Midi, range: BarRange, humming: Midi, chords?: ChordAnalysis): Promise<Midi>;
 }

@@ -3,12 +3,14 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { encodeMidi, makeDemo, parseMidi, tickToSeconds } from './midi.js';
 import { Player } from './player.js';
 import PianoRoll from './PianoRoll';
-import AudioTrim from './AudioTrim';
+import ChordTrack from './ChordTrack.tsx';
+import AudioTrim from './AudioTrim.tsx';
 import { RecordingMetronome } from './metronome';
 import { visualBeatAt, type VisualBeat } from './visualBeat';
 import { applySourceTempo, quantizeHummingMidi, fitHummingToSelection, selectionDuration } from './hummingTiming';
 import { musicService, transcriptionMode, generationMode } from './services';
-import type { BarRange, Midi } from './types';
+import { analyzeChords } from './chordAnalyzer';
+import type { BarRange, ChordAnalysis, ChordQuality, KeyEstimate, Midi } from './types';
 
 const time = (s: number) => `${Math.floor(Math.max(0, s) / 60)}:${String(Math.floor(Math.max(0, s)) % 60).padStart(2, '0')}`;
 type Snapshot = { tick: number; playing: boolean; loading: boolean; error?: string | null };
@@ -41,6 +43,10 @@ export default function App() {
   const sourcePlayer = usePlayer(), humPlayer = usePlayer(), resultPlayer = usePlayer();
   const [source, setSource] = useState<Midi | null>(null), [name, setName] = useState('');
   const [range, setRange] = useState<BarRange | null>(null), [hum, setHum] = useState<Midi | null>(null), [edited, setEdited] = useState<Midi | null>(null), [undo, setUndo] = useState<Midi | null>(null);
+  const [chords, setChords] = useState<ChordAnalysis | null>(null);
+  const [editedBeats, setEditedBeats] = useState<Set<number>>(() => new Set());
+  const [keyEdited, setKeyEdited] = useState(false);
+  const [sourceScrollLeft, setSourceScrollLeft] = useState(0);
   const [audio, setAudio] = useState<Blob | null>(null), [audioName, setAudioName] = useState('');
   const [comparison, setComparison] = useState<{ source: Midi; range: BarRange } | null>(null);
   const [humOrigin, setHumOrigin] = useState('');
@@ -77,7 +83,21 @@ export default function App() {
   const stopAll = (except?: Player) => { for (const p of [sourcePlayer.player, humPlayer.player, resultPlayer.player]) if (p !== except) p.pause(); };
   const toggle = (player: Player) => { if (player.playing || player.loading) player.pause(); else { stopAll(player); player.play().catch(error => setNotice(`無法啟動音訊播放：${error instanceof Error ? error.message : '請檢查瀏覽器音訊設定。'}`)); } };
   const invalidate = () => { revision.current++; cancelRecording(); setHum(null); setEdited(null); setComparison(null); setHummingOpen(false); humPlayer.player.pause(); resultPlayer.player.pause(); };
-  const load = (midi: Midi, filename: string) => { stopAll(); invalidate(); setSource(midi); setName(filename); setRange(null); setUndo(null); setAudio(null); sourcePlayer.player.setMidi(midi); };
+  const load = (midi: Midi, filename: string) => { stopAll(); invalidate(); setSource(midi); setChords(analyzeChords(midi)); setEditedBeats(new Set()); setKeyEdited(false); setSourceScrollLeft(0); setName(filename); setRange(null); setUndo(null); setAudio(null); sourcePlayer.player.setMidi(midi); };
+  const changeChord = (beat: number, next: { root: number; quality: ChordQuality }) => {
+    setChords(prev => prev ? { ...prev, chords: prev.chords.map(c => c.beat === beat ? { ...c, ...next } : c) } : prev);
+    setEditedBeats(prev => { const copy = new Set(prev); copy.add(beat); return copy; });
+  };
+  const changeKey = (nextKey: KeyEstimate) => {
+    setChords(prev => prev ? { ...prev, key: nextKey } : prev);
+    setKeyEdited(true);
+  };
+  const resetChords = () => {
+    if (!source) return;
+    setChords(analyzeChords(source));
+    setEditedBeats(new Set());
+    setKeyEdited(false);
+  };
   const upload = async (file?: File) => { if (!file) return; if (!/\.(mid|midi)$/i.test(file.name)) return setNotice('請選擇 .mid 或 .midi 檔案。'); if (file.size > 10 * 1024 * 1024) return setNotice('MIDI 檔案不能超過 10 MB。'); try { load(assignMidiRoles(parseMidi(await file.arrayBuffer())), file.name); } catch (error) { setNotice(`無法讀取 MIDI：${error instanceof Error ? error.message : '檔案格式錯誤'}`); } };
   const setInputAudio = (blob: Blob, filename: string) => { cancelRecording(); revision.current++; humPlayer.player.pause(); resultPlayer.player.pause(); setAudio(blob); setAudioName(filename); setHum(null); setEdited(null); setComparison(null); };
   const uploadAudio = (e: ChangeEvent<HTMLInputElement>) => { const file = e.target.files?.[0]; if (file) { if (file.size > 25 * 1024 * 1024) setNotice('音訊檔案不能超過 25 MB。'); else setInputAudio(file, file.name); } e.target.value = ''; };
@@ -93,7 +113,13 @@ export default function App() {
       metronome.current = guide;
       await guide.prepare();
       if (!isCurrent()) return;
-      const media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const media = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
       if (!isCurrent()) { media.getTracks().forEach(t => t.stop()); return; }
       stream.current = media;
       setNotice('');
@@ -148,16 +174,16 @@ export default function App() {
   };
   const transcribe = async (inputAudio: Blob) => { if (!source || !range) return; const current = revision.current; setBusy('transcribe'); try { const transcription = await musicService.transcribe(inputAudio); if (current !== revision.current) return; const result = fitHummingToSelection(quantizeHummingMidi(applySourceTempo(transcription, source, range)), source, range); setHumOrigin(transcriptionMode === 'remote' ? (result.transcriptionModel === 'cqt_1d' ? 'CQT-1D 實驗模型' : 'Dynamic HumTrans') : '模擬轉譜'); setHum(result); humPlayer.player.setMidi(result); } catch (error) { if (current === revision.current) setNotice(error instanceof Error ? error.message : '轉譜失敗，請再試一次。'); } finally { if (mounted.current) setBusy(''); } };
   const uploadHumMidi = async (file?: File) => { if (!file || !source || !range) return; if (!/\.(mid|midi)$/i.test(file.name) || file.size > 10 * 1024 * 1024) { setNotice('請選擇小於 10 MB 的 MIDI 檔案。'); return; } cancelRecording(); const current = ++revision.current; try { const midi = assignMidiRoles(parseMidi(await file.arrayBuffer())); if (current !== revision.current) return; if (midi.bars.length !== range.end - range.start) throw new Error(`旋律 MIDI 必須與選取範圍相同，為 ${range.end - range.start} 小節。`); const fitted = fitHummingToSelection(midi, source, range); stopAll(); setAudio(null); setEdited(null); setComparison(null); setHumOrigin('上傳的 MIDI'); setHum(fitted); humPlayer.player.setMidi(fitted); } catch (error) { if (current === revision.current) setNotice(`無法讀取旋律 MIDI：${error instanceof Error ? error.message : '檔案格式錯誤'}`); } };
-  const generate = async () => { if (!source || !range || !hum) return; const current = revision.current; setBusy('generate'); try { if (hum.bars.length !== range.end - range.start) throw new Error('哼唱小節數必須等於選取小節數。'); const result = await musicService.generate(source, range, hum); if (current !== revision.current) return; setComparison({ source, range }); setEdited(result); setVersion('original'); resultPlayer.player.setMidi(source); } catch (error) { if (current === revision.current) setNotice(error instanceof Error ? error.message : '產生結果失敗，請再試一次。'); } finally { if (mounted.current) setBusy(''); } };
+  const generate = async () => { if (!source || !range || !hum) return; const current = revision.current; setBusy('generate'); try { if (hum.bars.length !== range.end - range.start) throw new Error('哼唱小節數必須等於選取小節數。'); const result = await musicService.generate(source, range, hum, chords ?? undefined); if (current !== revision.current) return; setComparison({ source, range }); setEdited(result); setVersion('original'); resultPlayer.player.setMidi(source); } catch (error) { if (current === revision.current) setNotice(error instanceof Error ? error.message : '產生結果失敗，請再試一次。'); } finally { if (mounted.current) setBusy(''); } };
   const selectRange = (next: BarRange) => { if (range?.start === next.start && range.end === next.end) return; invalidate(); setRange(next); };
-  const accept = () => { if (!edited || !source) return; const old = source; stopAll(); invalidate(); setSource(edited); setUndo(old); setName('已接受的編輯版本'); setRange(null); sourcePlayer.player.setMidi(edited); setNotice('已接受修改，可以繼續編輯或復原上次修改。'); };
+  const accept = () => { if (!edited || !source) return; const old = source; stopAll(); invalidate(); setSource(edited); setChords(analyzeChords(edited)); setEditedBeats(new Set()); setKeyEdited(false); setUndo(old); setName('已接受的編輯版本'); setRange(null); sourcePlayer.player.setMidi(edited); setNotice('已接受修改，可以繼續編輯或復原上次修改。'); };
   const download = () => { if (!edited) return; const url = URL.createObjectURL(new Blob([encodeMidi(edited)], { type: 'audio/midi' })); const a = document.createElement('a'); a.href = url; a.download = 'hum2edit-result.mid'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
   return <><header className="topbar"><a className="brand" href="#"><span className="brand-icon">♫</span><span>hum<span className="brand-accent">2</span>edit<small>MELODY WORKSPACE</small></span></a><span className="demo-badge"><i/> {generationMode === 'remote' ? '生成服務' : transcriptionMode === 'remote' ? '轉譜服務 / 模擬編輯' : '模擬模式'}</span></header><main>
     <section className="intro"><div><div className="eyebrow">YOUR MUSIC, REIMAGINED <span>✳</span></div><h1>把腦海中的旋律，<br/><em>哼</em>進你的音樂裡。</h1><p>上傳 MIDI、選取想修改的小節，再用哼唱描繪新的旋律。</p></div><div className="intro-art" aria-hidden="true"><span>♪</span><span>♫</span><span>♩</span><div className="art-line"/></div></section>
     <nav className="steps" aria-label="編輯步驟">{['匯入樂曲', '選取與哼唱', '比較與完成'].map((label, i) => <div className={`step ${i === 0 || (i === 1 && source) || (i === 2 && edited) ? 'active' : ''}`} key={label}><b>0{i + 1}</b><span>{label}<small>{['IMPORT', 'HUM', 'REVIEW'][i]}</small></span></div>)}</nav>
     <input ref={input} type="file" accept=".mid,.midi,audio/midi" hidden onChange={e => { void upload(e.target.files?.[0]); e.target.value = ''; }}/>
     {!source && <section className="panel upload-panel"><Heading kicker="STEP 01 / YOUR TRACK" title="從一首歌開始" description="上傳你想編輯的 MIDI 檔案，支援 1–3 個有音符的音軌。" side={<span className="number-mark">01</span>}/><div className="dropzone" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); void upload(e.dataTransfer.files[0]); }} onClick={() => input.current?.click()} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.current?.click(); } }}><span className="upload-icon">↑</span><strong>拖曳 MIDI 到這裡</strong><span>或 <u>瀏覽檔案</u> 上傳</span><small>支援 .mid / .midi · 最大 10 MB</small></div><div className="example-row"><span>還沒有 MIDI？</span><button className="text-button" onClick={() => load(makeDemo(), 'Morning Sketch.mid · 範例樂曲')}>試試範例樂曲 ↗</button></div></section>}
-    {source && <section className="panel editor-panel"><Heading kicker="STEP 02 / SELECT A MOMENT" title="找到想改變的片段" description="在小節標尺上拖曳選取範圍；拖曳橘色游標可調整播放位置。" side={<div>{undo && <button className="button ghost small" onClick={() => load(undo, '復原後的版本')}>復原上次修改</button>} <button className="button ghost small" onClick={() => input.current?.click()}>更換 MIDI</button></div>}/><div className="track-info"><div className="track-icon">♫</div><div><strong>{name}</strong><small>{source.bars.length} 小節 · {sourceTrackCount} 音軌 · {Math.round(60000000 / source.tempos[0].us)} BPM · {source.signatures[0].numerator}/{source.signatures[0].denominator}</small></div><span className="track-tag">ORIGINAL</span></div><p>偵測到 {sourceTrackCount} 個音軌</p><Transport state={sourcePlayer} onPlay={() => toggle(sourcePlayer.player)}/><PianoRoll midi={source} tick={sourcePlayer.tick} range={range} editable onSeek={t => sourcePlayer.player.seek(t)} onSelect={selectRange}/><div className="selection-footer"><div><span className="selection-dot"/><strong>{range ? `已選取第 ${range.start + 1}–${range.end} 小節 · ${range.end - range.start} 小節` : '尚未選取小節'}</strong><small>在上方小節標尺拖曳選取</small></div><button className="button primary" disabled={!range} onClick={() => setHummingOpen(true)}>為這段加入哼唱 <span>→</span></button></div></section>}
+    {source && <section className="panel editor-panel"><Heading kicker="STEP 02 / SELECT A MOMENT" title="找到想改變的片段" description="在小節標尺上拖曳選取範圍；拖曳橘色游標可調整播放位置。" side={<div>{undo && <button className="button ghost small" onClick={() => load(undo, '復原後的版本')}>復原上次修改</button>} <button className="button ghost small" onClick={() => input.current?.click()}>更換 MIDI</button></div>}/><div className="track-info"><div className="track-icon">♫</div><div><strong>{name}</strong><small>{source.bars.length} 小節 · {sourceTrackCount} 音軌 · {Math.round(60000000 / source.tempos[0].us)} BPM · {source.signatures[0].numerator}/{source.signatures[0].denominator}</small></div><span className="track-tag">ORIGINAL</span></div><p>偵測到 {sourceTrackCount} 個音軌</p><Transport state={sourcePlayer} onPlay={() => toggle(sourcePlayer.player)}/><PianoRoll midi={source} tick={sourcePlayer.tick} range={range} editable onSeek={t => sourcePlayer.player.seek(t)} onSelect={selectRange} scrollLeft={sourceScrollLeft} onScroll={setSourceScrollLeft}/>{chords && <ChordTrack midi={source} chords={chords} range={range} scrollLeft={sourceScrollLeft} onScroll={setSourceScrollLeft} onChangeChord={changeChord} onChangeKey={changeKey} editedBeats={editedBeats} onReset={editedBeats.size > 0 || keyEdited ? resetChords : undefined}/>}<div className="selection-footer"><div><span className="selection-dot"/><strong>{range ? `已選取第 ${range.start + 1}–${range.end} 小節 · ${range.end - range.start} 小節` : '尚未選取小節'}</strong><small>在上方小節標尺拖曳選取</small></div><button className="button primary" disabled={!range} onClick={() => setHummingOpen(true)}>為這段加入哼唱 <span>→</span></button></div></section>}
     {source && hummingOpen && <section className="panel"><Heading kicker="STEP 02 / YOUR MELODY" title="哼出你的想法" description="哼唱小節數必須等於選取的小節數。錄音後依原曲速度裁切固定長度，再轉換成旋律。" side={<span className="number-mark">02</span>}/><div className="input-grid"><div className="input-card"><div className="card-icon">◉</div><h3>直接錄製</h3><p>依片段速度 {Math.round(60000000 / countTempo)} BPM 倒數 4 拍後開始錄音，倒數與錄音中皆有節拍聲及視覺拍點，並跟隨原曲變速與拍號變化。建議戴耳機，避免節拍聲被麥克風收錄。請哼唱 {range ? range.end - range.start : 0} 小節，共 {targetDuration.toFixed(2)} 秒。</p><button className="button dark" onClick={() => void record()}>{preparing ? '取消倒數' : recording ? '■  停止錄音' : '●  開始錄音'}</button>{preparing && <div className="record-status" role="status" aria-live="polite">{countdown === null ? '準備麥克風…' : `準備錄音：${countdown}`}</div>}{recording && <div className="record-status">錄音中 {time(recordTime)}</div>}
         {preparing && countdown !== null && <BeatIndicator beat={5 - countdown} total={4} bpm={Math.round(60000000 / countTempo)} pulseKey={`count-${countdown}`} progress={0} countdown/>}
         {recording && visualBeat && <BeatIndicator {...visualBeat}/>}
