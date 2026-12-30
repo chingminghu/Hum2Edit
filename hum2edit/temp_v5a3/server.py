@@ -46,7 +46,7 @@ def create_app(checkpoint=None, device=None, temperature=0.2, rounds=10, *, tran
                 'missing_modules': [] if bridge is not None else ['v5a3_model'],
                 'checkpoint_configured': checkpoint.is_file(),
                 'representation': 'v5a3-four-stream', 'decoding': 'maskgit' if rounds else 'left-to-right',
-                'architecture': 'V5A3', 'chord_on': False,
+                'architecture': 'V5A3', 'chord_on': False, 'chords_supported': True,
                 'transcription_ready': transcriber.model is not None,
                 'transcription_model': transcriber.model_name,
                 'transcription_detail': transcriber.error,
@@ -55,10 +55,17 @@ def create_app(checkpoint=None, device=None, temperature=0.2, rounds=10, *, tran
 
     @app.post('/api/generate')
     async def generate(source_midi: UploadFile = File(...), humming_midi: UploadFile = File(...),
-                       start_bar: int = Form(...), end_bar: int = Form(...), seed: int = Form(0)):
+                       start_bar: int = Form(...), end_bar: int = Form(...), seed: int = Form(0),
+                       chords: str | None = Form(None)):
         try:
             if app.state.bridge is None:
                 raise HTTPException(503, 'V5A3 模型尚未載入')
+            chords_data = None
+            if chords is not None:
+                try:
+                    chords_data = json.loads(chords)
+                except ValueError as exc:
+                    raise HTTPException(422, {'code': 'invalid_chords', 'message': 'chords JSON 格式不合法'}) from exc
             with tempfile.TemporaryDirectory(prefix='hum2edit-v5a3-') as folder:
                 root = Path(folder)
                 source, hum, output = root / 'source.mid', root / 'hum.mid', root / 'result.mid'
@@ -66,7 +73,7 @@ def create_app(checkpoint=None, device=None, temperature=0.2, rounds=10, *, tran
                 await save_upload(humming_midi, hum)
                 async with lock:
                     task = asyncio.create_task(asyncio.to_thread(app.state.bridge.generate,
-                        source, hum, output, start_bar, end_bar, seed))
+                        source, hum, output, start_bar, end_bar, seed, chords_data))
                     try:
                         report = await asyncio.shield(task)
                     except asyncio.CancelledError:
@@ -74,7 +81,8 @@ def create_app(checkpoint=None, device=None, temperature=0.2, rounds=10, *, tran
                         raise
                 logging.info('V5A3 generation: %s', json.dumps(report, ensure_ascii=False))
                 return Response(output.read_bytes(), media_type='audio/midi', headers={
-                    'X-Hum2Edit-Model': 'V5A3', 'X-Hum2Edit-Chord-On': 'false',
+                    'X-Hum2Edit-Model': 'V5A3',
+                    'X-Hum2Edit-Chord-On': 'true' if report['chord_on'] else 'false',
                     'X-Hum2Edit-Boundary-Policy': report['merge']['boundary_policy'],
                     'X-Hum2Edit-Affected-Notes': str(report['merge']['affected_source_note_count']),
                     'X-Hum2Edit-Kstar': str(report['kstar']),

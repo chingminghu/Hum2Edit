@@ -130,11 +130,14 @@ class MidoMidiIO:
     preserve raw events and record each resolution in source diagnostics.
     """
 
-    def __init__(self, *, note_overlap="reject", global_conflicts="reject"):
-        if note_overlap not in ("reject", "fifo") or global_conflicts not in ("reject", "last"):
+    def __init__(self, *, note_overlap="reject", global_conflicts="reject", malformed_notes="reject"):
+        if (note_overlap not in ("reject", "fifo")
+                or global_conflicts not in ("reject", "last")
+                or malformed_notes not in ("reject", "ignore")):
             raise ValueError("Unknown MIDI resolution policy")
         self.note_overlap = note_overlap
         self.global_conflicts = global_conflicts
+        self.malformed_notes = malformed_notes
 
     def read(self, path: Path) -> MidiDocument:
         try:
@@ -178,17 +181,28 @@ class MidoMidiIO:
                         active.setdefault(key, deque()).append((tick, msg.velocity, index))
                     else:
                         if key not in active:
-                            raise PipelineError(f"Unmatched note-off: track={track_id}, channel/pitch={key}")
+                            message = f"Unmatched note-off: track={track_id}, channel/pitch={key}"
+                            if self.malformed_notes == "reject":
+                                raise PipelineError(message)
+                            diagnostics.append(message + "; ignored")
+                            continue
                         on, velocity, on_index = active[key].popleft()
                         if not active[key]:
                             del active[key]
                         if tick <= on:
-                            raise PipelineError("Nonpositive MIDI note duration")
+                            message = "Nonpositive MIDI note duration"
+                            if self.malformed_notes == "reject":
+                                raise PipelineError(message)
+                            diagnostics.append(f"{message}: track={track_id}, channel/pitch={key}; ignored")
+                            continue
                         note = Note(msg.note, on/mid.ticks_per_beat, (tick-on)/mid.ticks_per_beat,
                                     velocity, track_id, msg.channel)
                         bindings.append(NoteBinding(note, on_index, index))
             if active:
-                raise PipelineError(f"Unclosed note-on in track {track_id}")
+                message = f"Unclosed note-on in track {track_id}"
+                if self.malformed_notes == "reject":
+                    raise PipelineError(message)
+                diagnostics.append(message + "; ignored")
             last_tick = max(last_tick, tick)
             tracks.append(tuple(events))
         tempo_values = {0: 500000} | _normalize_map(tempos, 'tempo', self.global_conflicts, diagnostics)

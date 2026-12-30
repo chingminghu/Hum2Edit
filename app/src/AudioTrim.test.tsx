@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import AudioTrim from './AudioTrim';
+import AudioTrim from './AudioTrim.tsx';
 import * as audioTrim from './audioTrim';
 
 const buffer = (duration = 4): audioTrim.DecodedAudio => ({ sampleRate: 100, length: duration * 100, numberOfChannels: 1, duration, getChannelData: () => new Float32Array(duration * 100).fill(0.5) });

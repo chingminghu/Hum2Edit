@@ -108,7 +108,7 @@ export function encodeMidi(midi) {
   for(const c of midi.controls ?? []) add(c.tick,[0xb0|(c.channel&15),c.controller,c.value],0,channelTrack(c.channel));
   for(const b of midi.bends ?? []) add(b.tick,[0xe0|(b.channel&15),b.value&127,(b.value>>7)&127],0,channelTrack(b.channel));
   for(const p of midi.programs ?? []) add(p.tick,[0xc0|(p.channel&15),p.program],1,channelTrack(p.channel));
-  for(const n of midi.notes){add(n.start,[0x90|(n.channel&15),n.pitch,n.velocity],2,n.track);add(n.end,[0x80|(n.channel&15),n.pitch,0],1,n.track);}
+  for(const n of midi.notes){if(Math.round(n.end)<=Math.round(n.start))continue;add(n.start,[0x90|(n.channel&15),n.pitch,n.velocity],2,n.track);add(n.end,[0x80|(n.channel&15),n.pitch,0],1,n.track);}
   const u32=n=>[(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255];
   const output = [77,84,104,100,0,0,0,6,0,count > 1 ? 1 : 0,(count>>8)&255,count&255,(midi.ppq>>8)&255,midi.ppq&255];
   for (const events of tracks) {

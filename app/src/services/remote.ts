@@ -12,7 +12,7 @@ export const remoteService: MusicService = {
     midi.transcriptionModel = response.headers.get('X-Humtrans-Model') ?? undefined;
     return midi;
   },
-  async generate(source, range, humming) {
+  async generate(source, range, humming, chords) {
     if (!Number.isInteger(range.start) || !Number.isInteger(range.end)
         || range.start < 0 || range.end <= range.start || range.end > source.bars.length) {
       throw new Error('請選擇有效的小節範圍。');
@@ -22,6 +22,7 @@ export const remoteService: MusicService = {
     data.append('humming_midi', new Blob([encodeMidi(humming)], { type: 'audio/midi' }), 'humming.mid');
     data.append('start_bar', String(range.start));
     data.append('end_bar', String(range.end));
+    if (chords) data.append('chords', JSON.stringify(chords));
     const response = await requireSuccess(await fetch('/api/generate', { method: 'POST', body: data }));
     return parseMidi(await response.arrayBuffer());
   },
